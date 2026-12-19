@@ -6,8 +6,8 @@ app = marimo.App()
 
 @app.cell
 def _():
-    import time
     import random
+    import time
     from array import array
 
     import pycuda.autoinit
@@ -19,94 +19,99 @@ def _():
 
 @app.function
 def gaussian_eliminate_cpu(A, b):
-    """
-    A — список списков (n x n), b — список (n).
-    Возвращает список x (n).
-    """
     n = len(A)
-    A = [row[:] for row in A]
-    b = b[:]
+    A = [row.copy() for row in A]
+    b = b.copy()
 
-    # Прямой ход
     for k in range(n - 1):
-        pivot = A[k][k]
         for i in range(k + 1, n):
-            factor = A[i][k] / pivot
+            factor = A[i][k] / A[k][k]
+
             for j in range(k, n):
                 A[i][j] -= factor * A[k][j]
+
             b[i] -= factor * b[k]
 
-    # Обратная подстановка
     x = [0.0] * n
+
     for i in range(n - 1, -1, -1):
         s = b[i]
+
         for j in range(i + 1, n):
             s -= A[i][j] * x[j]
+
         x[i] = s / A[i][i]
+
     return x
 
 
 @app.cell
 def _(SourceModule, array, cuda):
     kernel_code = """
-    __global__ void gaussian_eliminate(double *A, double *b, int n, int k) {
-        int row = blockIdx.x * blockDim.x + threadIdx.x;
-        if (row <= k || row >= n) return;
-        double factor = A[row * n + k] / A[k * n + k];
-        for (int j = k; j < n; j++) {
-            A[row * n + j] -= factor * A[k * n + j];
-        }
-        b[row] -= factor * b[k];
+    __global__ void eliminate(double *A, double *b, int n, int k) {
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+        if (i <= k || i >= n)
+            return;
+
+        double factor = A[i * n + k] / A[k * n + k];
+
+        for (int j = k; j < n; j++)
+            A[i * n + j] -= factor * A[k * n + j];
+
+        b[i] -= factor * b[k];
     }
     """
 
-    mod = SourceModule(kernel_code)
-    gaussian_eliminate_gpu_kernel = mod.get_function("gaussian_eliminate")
-    gaussian_eliminate_gpu_kernel.prepare("PPii")
-
+    module = SourceModule(kernel_code)
+    eliminate = module.get_function("eliminate")
+    eliminate.prepare("PPii")
 
     def solve_gpu(A, b):
-        """
-        Решение СЛАУ на GPU через PyCUDA.
-        A, b — списки Python (float). Возвращает список x.
-        Внутри используется float32.
-        """
         n = len(A)
 
-        A_flat = array('d', (A[i][j] for i in range(n) for j in range(n)))
-        b_arr = array('d', b)
+        A_flat = array("d", (v for row in A for v in row))
+        b_flat = array("d", b)
 
-        A_gpu = cuda.mem_alloc(A_flat.itemsize * len(A_flat))
-        b_gpu = cuda.mem_alloc(b_arr.itemsize * len(b_arr))
+        A_gpu = cuda.mem_alloc(len(A_flat) * A_flat.itemsize)
+        b_gpu = cuda.mem_alloc(len(b_flat) * b_flat.itemsize)
 
         try:
             cuda.memcpy_htod(A_gpu, A_flat)
-            cuda.memcpy_htod(b_gpu, b_arr)
+            cuda.memcpy_htod(b_gpu, b_flat)
 
-            block_size = 256
-            grid_size = (n + block_size - 1) // block_size
+            block = 256
+            grid = (n + block - 1) // block
+
             for k in range(n - 1):
-                gaussian_eliminate_gpu_kernel.prepared_call(
-                    (grid_size, 1), (block_size, 1, 1),
-                    int(A_gpu), int(b_gpu), n, k
+                eliminate.prepared_call(
+                    (grid, 1),
+                    (block, 1, 1),
+                    int(A_gpu),
+                    int(b_gpu),
+                    n,
+                    k,
                 )
 
             cuda.Context.synchronize()
 
-            A_host = array('d', [0.0] * (n * n))
-            b_host = array('d', [0.0] * n)
-            cuda.memcpy_dtoh(A_host, A_gpu)
-            cuda.memcpy_dtoh(b_host, b_gpu)
+            cuda.memcpy_dtoh(A_flat, A_gpu)
+            cuda.memcpy_dtoh(b_flat, b_gpu)
+
         finally:
             A_gpu.free()
             b_gpu.free()
 
         x = [0.0] * n
+
         for i in range(n - 1, -1, -1):
-            s = b_host[i]
+            s = b_flat[i]
+
             for j in range(i + 1, n):
-                s -= A_host[i * n + j] * x[j]
-            x[i] = s / A_host[i * n + i]
+                s -= A_flat[i * n + j] * x[j]
+
+            x[i] = s / A_flat[i * n + i]
+
         return x
 
     return (solve_gpu,)
@@ -114,70 +119,79 @@ def _(SourceModule, array, cuda):
 
 @app.cell
 def _(random, time):
-    def residual(A, x, b):
-        """Максимальная невязка ||A x - b||_inf."""
-        n = len(A)
-        max_r = 0.0
-        for i in range(n):
-            s = 0.0
-            for j in range(n):
-                s += A[i][j] * x[j]
-            r = abs(s - b[i])
-            if r > max_r:
-                max_r = r
-        return max_r
-    
     def make_system(n, seed=42):
-        """Генерирует диагонально доминирующую систему (A, b)."""
-        random.seed(seed)
-        A = [[random.uniform(-1, 1) for _ in range(n)] for _ in range(n)]
+        rng = random.Random(seed)
+
+        A = [
+            [rng.uniform(-1, 1) for _ in range(n)]
+            for _ in range(n)
+        ]
+
         for i in range(n):
-            A[i][i] += n  # диагональное доминирование
-        b = [random.uniform(-1, 1) for _ in range(n)]
+            A[i][i] += n
+
+        b = [rng.uniform(-1, 1) for _ in range(n)]
         return A, b
 
+    def residual(A, x, b):
+        n = len(A)
+        result = 0.0
 
-    def benchmark(func, *args, repeat=3, warmup=1):
-        """Минимальное время выполнения среди repeat запусков после warmup."""
-        for _ in range(warmup):
-            func(*args)
-        best = float("inf")
+        for i in range(n):
+            s = sum(A[i][j] * x[j] for j in range(n))
+            result = max(result, abs(s - b[i]))
+
+        return result
+
+    def benchmark(func, A, b, repeat=3):
+        func(A, b)
+
+        times = []
+
         for _ in range(repeat):
-            t0 = time.perf_counter()
-            func(*args)
-            dt = time.perf_counter() - t0
-            if dt < best:
-                best = dt
-        return best
+            start = time.perf_counter()
+            func(A, b)
+            times.append(time.perf_counter() - start)
+
+        return min(times)
 
     return benchmark, make_system, residual
 
 
 @app.cell
-def _(benchmark, make_system, residual, solve_gpu):
+def _(
+    benchmark,
+    gaussian_eliminate_cpu,
+    make_system,
+    residual,
+    solve_gpu,
+):
     sizes = [32, 64, 128, 256]
 
-    print(f"{'n':>5} | {'CPU (ms)':>16} | {'GPU (ms)':>16} | {'CPU/GPU':>10}")
-    print("-" * 60)
+    print(f"{'N':>5} {'CPU, мс':>12} {'GPU, мс':>12} {'Ускорение':>12}")
+    print("-" * 45)
 
     for n in sizes:
         A, b = make_system(n)
 
-        t_cpu = benchmark(gaussian_eliminate_cpu, A, b, repeat=3)
-        t_gpu = benchmark(solve_gpu, A, b, repeat=3)
-        ratio = t_cpu / t_gpu if t_gpu > 0 else float("nan")
+        cpu_time = benchmark(gaussian_eliminate_cpu, A, b)
+        gpu_time = benchmark(solve_gpu, A, b)
 
-        print(f"{n:>5} | {t_cpu * 1000:>16.2f} | {t_gpu * 1000:>16.2f} | {ratio:>10.2f}")
+        speedup = cpu_time / gpu_time
 
-    n = 6
-    A, b = make_system(n)
+        print(
+            f"{n:>5} "
+            f"{cpu_time * 1000:>12.3f} "
+            f"{gpu_time * 1000:>12.3f} "
+            f"{speedup:>12.3f}"
+        )
+
+    A, b = make_system(6)
+
     x_cpu = gaussian_eliminate_cpu(A, b)
     x_gpu = solve_gpu(A, b)
 
-    print(f"\nПроверка (n={n}):")
-    print(f"  Невязка CPU: {residual(A, x_cpu, b):.2e}")
-    print(f"  Невязка GPU: {residual(A, x_gpu, b):.2e}")
+    print("\nПроверка решения:")
+    print(f"CPU: {residual(A, x_cpu, b):.3e}")
+    print(f"GPU: {residual(A, x_gpu, b):.3e}")
 
-
-if __name__ == "__main__":
-    app.run()
